@@ -68,7 +68,7 @@ Codex 的 hook 不能推迟一轮中间的压缩，所以插件在一轮结束�
 |---|---|---|
 | 允许压缩线 | 200000 | 超过它、做完过一件事后，在一轮结束时压缩 |
 | 最少腾出空间 | 60000 | 预计腾出的空间少于它时不压缩 |
-| 空闲等待 | 180 | 决定压缩后，等你空闲这么多秒才压；期间发了消息或命令就取消 |
+| 空闲等待 | 180 | 决定压缩后，等你空闲这么多秒才压；期间你发了消息或命令就取消（后台任务的通知、别的 agent 的回报不算） |
 
 - Claude Code：插件配置项 `allowLineTokens`、`minFreedTokens`、`compactIdleSeconds`，留空用默认值。
 - Pi：命令行开关 `--smartcompact-allow-line`、`--smartcompact-min-freed`、`--smartcompact-idle-seconds`。

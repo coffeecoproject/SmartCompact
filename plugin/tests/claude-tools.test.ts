@@ -13,8 +13,8 @@ test('checkpoint 工具记录笔记，输入不合法时说明原因', async ($,
 
 test('/smartcompact 未知参数给出用法，未初始化时给出提示', async ($, on) => {
   stubHost(on)
-  const unknown = await $.command.run({ command: 'smartcompact', args: 'xyz' })
+  const unknown = await $.command.run({ command: 'smartcompact', args: 'xyz', origin: { kind: 'composer' } })
   expect(unknown.text).toContain('用法')
-  const report = await $.command.run({ command: 'smartcompact', args: '' })
+  const report = await $.command.run({ command: 'smartcompact', args: '', origin: { kind: 'composer' } })
   expect(report.text).toContain('尚未完成初始化')
 })

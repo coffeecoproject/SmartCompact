@@ -33,6 +33,7 @@ import {
   withSignals,
 } from '../src/core/state.ts'
 import type { NativeSetup } from '../src/claude/native.ts'
+import { fromUser } from '../src/claude/origin.ts'
 import { QUEUED_COMPACT_ARGS, queuedCompaction, withFullInstructions } from '../src/claude/queued.ts'
 import { recognize, taskCompleted, taskCreated } from '../src/claude/recognize.ts'
 import { parseRecord, RECORD_PREFIX, type SessionRecord, staleRecordKeys } from '../src/claude/record.ts'
@@ -45,10 +46,13 @@ const COMPACT_DELAY_MS = 500
 const CLAUDE_PRICES = pricesFor('anthropic')
 
 let params: Params = resolveParams()
-/** 一轮结束后等用户空闲再执行的压缩；用户发新消息时作废，到点时再核对会话现状。 */
-let pendingCompaction: PendingCompaction | null = null
-/** 无界面会话里改为排队执行 /compact，等空闲才运行；期间压缩过或用户发了新消息就作废。 */
-let queuedPending = false
+/**
+ * 一轮结束时决定的压缩，从决定到执行完只有这一张单：等用户空闲（waiting）、到点在尝试（attempting）、
+ * 无界面会话里已排队 /compact 等空闲才运行（queued）。用户本人来了消息或命令、一轮结束时重新判断不该压了，
+ * 不管在哪个阶段都撤销；自动来的一轮（后台通知、子 agent 回报）不撤销，结束时仍该压就沿用原来的时间。
+ */
+type Pending = { ticket: PendingCompaction; phase: 'waiting' | 'attempting' | 'queued' }
+let pending: Pending | null = null
 
 async function loadRecord($: EngineInterface): Promise<SessionRecord> {
   return parseRecord(await $.store.get(`${RECORD_PREFIX}${await $.session.id()}`))
@@ -92,12 +96,22 @@ async function sample($: EngineInterface, state: SessionState, lines: Lines | nu
   return { tokens, state: withSample(state, tokens, lines.ceiling, CLAUDE_PRICES) }
 }
 
-async function compactNow($: EngineInterface, ticket: PendingCompaction): Promise<void> {
-  if (pendingCompaction !== ticket) return
-  pendingCompaction = null
+/** 撤销这张单，下一次一轮结束时重新判断；已排队的 /compact 运行时认出作废跳过。 */
+async function cancelCompaction($: EngineInterface, reason: string): Promise<void> {
+  if (!pending) return
+  pending = null
+  await log($, { event: 'compacted', action: 'cancelled', reason, trigger: 'plugin' })
+}
+
+async function compactNow($: EngineInterface, entry: Pending): Promise<void> {
+  if (pending !== entry || entry.phase !== 'waiting') return
+  entry.phase = 'attempting'
   try {
-    // 等待期间用户可能 /clear、自己 /compact 或暂停了插件，这些都不经过 prompt.submit。
-    const stale = staleCompaction(ticket, await loadSession($), await $.session.id())
+    // 等待期间可能换了会话、原生压缩过或暂停了插件，这些不一定是用户本人来的消息或命令。
+    const stale = staleCompaction(entry.ticket, await loadSession($), await $.session.id())
+    // 核对期间用户来过，这张单已撤销。之后压缩一旦开始就撤不回，这张单到此为止；被拒时再留回来。
+    if (pending !== entry) return
+    pending = null
     if (stale) {
       await log($, { event: 'compacted', action: 'skipped', reason: stale, trigger: 'plugin' })
       return
@@ -111,21 +125,31 @@ async function compactNow($: EngineInterface, ticket: PendingCompaction): Promis
     await saveSession($, withCompaction(before, done.tokensBefore ?? 0, done.tokensAfter ?? 0))
     await log($, { event: 'compacted', trigger: 'plugin', tokensBefore: done.tokensBefore, tokensAfter: done.tokensAfter, ...cycleReads(before) })
   } catch (error) {
-    // 无界面会话（桌面 App、SDK、-p）暂不支持直接压缩，改为排队执行 /compact，等会话空闲时运行。
-    if (String(error).includes('headless')) {
-      try {
-        queuedPending = true
-        await $.command.run({ command: 'compact', args: QUEUED_COMPACT_ARGS })
-        await log($, { event: 'compacted', action: 'queued', trigger: 'plugin' })
-        return
-      } catch (queueError) {
-        queuedPending = false
-        error = queueError
-      }
-    }
-    // 一轮进行中调用会被拒，比如用户在等待期间发了消息：放弃这次，下一轮再判断。
-    await log($, { event: 'compacted', action: 'failed', trigger: 'plugin', detail: String(error) })
+    await afterFailure($, entry, error)
   }
+}
+
+/**
+ * 压缩没成：无界面会话（桌面 App、SDK、-p）不支持直接压缩，改为排队执行 /compact，等会话空闲时运行；
+ * 一轮进行中调用会被拒（到点时自动来的一轮还在跑），或核对时出错，就留着这张单，这一轮结束时仍该压就马上压。
+ * 期间有了新的单就以新的为准。
+ */
+async function afterFailure($: EngineInterface, entry: Pending, error: unknown): Promise<void> {
+  const keep = pending === null || pending === entry
+  if (keep) pending = entry
+  if (keep && String(error).includes('headless')) {
+    entry.phase = 'queued'
+    try {
+      await $.command.run({ command: 'compact', args: QUEUED_COMPACT_ARGS })
+      await log($, { event: 'compacted', action: 'queued', trigger: 'plugin' })
+      return
+    } catch (queueError) {
+      error = queueError
+    }
+  }
+  // 排队期间用户来过的，这张单已撤销，不再留着。
+  if (pending === entry) entry.phase = 'waiting'
+  await log($, { event: 'compacted', action: 'failed', trigger: 'plugin', detail: String(error) })
 }
 
 async function runCommand($: EngineInterface, args: string): Promise<string> {
@@ -171,6 +195,12 @@ export const register: Register = (on, options) => {
     }
     return result
   })
+
+  // 用户本人敲的斜杠命令不经过 prompt.submit，在这里认；插件排队的 /compact 来源是插件，不算。
+  on('command.run', async ($, e, next) => {
+    if (fromUser(e.origin)) await cancelCompaction($, 'user-input')
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'smartcompact' }, async ($, e) => ({ text: await runCommand($, e.args) })).catch(() => ({
     text: 'SmartCompact 命令执行失败。',
@@ -224,18 +254,9 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // 等待期间开始了新的一轮（用户回话、斜杠命令、后台任务的通知），说明还在进行，这次不压，等下一次停顿。
-  // 斜杠命令不经过 prompt.submit，所以接在每一轮都会触发的 turn.start 上。
-  on('turn.start', async ($, e, next) => {
-    if (pendingCompaction) {
-      pendingCompaction = null
-      await log($, { event: 'compacted', action: 'cancelled', reason: 'new-turn', trigger: 'plugin' })
-    }
-    return next(e)
-  }).catch(($, e, next) => next(e))
-
+  // 不接 turn.start：子 agent 开工也触发它，又分不出来；按来源判断要在收到消息时做。
   on('prompt.submit', async ($, e, next) => {
-    queuedPending = false
+    if (fromUser(e.origin)) await cancelCompaction($, 'user-input')
     const context = [...(e.context ?? [])]
     const lines = await loadLines($)
     const reminder = lines ? promptReminder(await loadSession($), (await $.session.usage()).context.tokens, lines, params, CHECKPOINT_TOOL) : undefined
@@ -250,8 +271,12 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     try {
-      // 被用户打断或出错结束的一轮不压缩；子 agent 的一轮结束时主会话还在进行，也不算。
-      if (e.reason !== 'answer' || e.agentId) return result
+      // 子 agent 的一轮结束时主会话还在进行，不算；被打断或出错结束的一轮不压缩，等着的也撤销。
+      if (e.agentId) return result
+      if (e.reason !== 'answer') {
+        await cancelCompaction($, `turn-${e.reason}`)
+        return result
+      }
       const loaded = await loadSession($)
       const replied = { ...loaded, ledger: recordLastReply(loaded.ledger, e.answer) }
       const lines = await loadLines($)
@@ -267,12 +292,16 @@ export const register: Register = (on, options) => {
       )
       const sinceMilestoneTokens = decision.action === 'compact' ? growthSinceMilestone(state.work, tokens) : undefined
       if (decision.action !== 'none') await log($, { event: 'turn-end', action: decision.action, reason: decision.reason, tokens, sinceMilestoneTokens })
-      if (decision.action === 'compact') {
+      if (decision.action !== 'compact') {
+        // 重新判断不该压了（比如自动来的这一轮又改了文件、测试没过）：撤销等着的，等下一次停顿。
+        await cancelCompaction($, decision.reason)
+      } else if (!pending || pending.phase === 'waiting') {
         // 等用户空闲一会儿再压：还在讨论时不打断，用户也不用等压缩完才得到回复。
+        // 已经在等的沿用原来的时间，自动来的一轮不往后推；到点时有一轮在跑被拒了的，这时马上压。已排队的等它运行。
         const now = await $.clock.now()
-        const ticket = planCompaction(await $.session.id(), state, now, params)
-        pendingCompaction = ticket
-        $.clock.after(Math.max(COMPACT_DELAY_MS, ticket.notBefore - now), () => compactNow($, ticket))
+        const entry: Pending = pending ?? { ticket: planCompaction(await $.session.id(), state, now, params), phase: 'waiting' }
+        if (!pending || entry.ticket.notBefore <= now) $.clock.after(Math.max(COMPACT_DELAY_MS, entry.ticket.notBefore - now), () => compactNow($, entry))
+        pending = entry
       }
     } catch (error) {
       await log($, { event: 'error', reason: 'turn.complete', detail: String(error) })
@@ -283,13 +312,14 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     // 子 agent 自己的压缩和提前计算的摘要不干预；原生自动压缩一律放行；笔记由 SessionStart 补回。
     if (e.agentId || e.trigger === 'precompute') return next(e)
-    const queued = queuedCompaction(e, queuedPending)
+    const queued = queuedCompaction(e, pending?.phase === 'queued')
     const ours = queued === 'ours'
     if (queued === 'stale') {
       await log($, { event: 'compacted', action: 'skipped', trigger: 'plugin', detail: 'stale' })
       return { skip: 'SmartCompact: skipped a queued compaction that is no longer needed.' }
     }
-    queuedPending = false
+    // 排着的那次已经用不上了：就是这次，或者原生压缩、用户的 /compact 先压了。
+    if (pending?.phase === 'queued') pending = null
     const state = await loadSession($)
     const result = await next(withFullInstructions(e))
     if (result.skip !== undefined) return result

@@ -68,7 +68,7 @@ Codex hooks cannot postpone a compaction in the middle of a turn, so SmartCompac
 |---|---|---|
 | Allow line | 200000 | Above it, compact when a turn ends once a piece of work has been finished |
 | Minimum freed | 60000 | Skip compaction if it is expected to free less than this |
-| Idle wait | 180 | After deciding to compact, wait until you have been idle this many seconds; a new message or command cancels it |
+| Idle wait | 180 | After deciding to compact, wait until you have been idle this many seconds; a message or command from you cancels it (background-task notifications and other agents' reports do not) |
 
 - Claude Code: the plugin options `allowLineTokens`, `minFreedTokens` and `compactIdleSeconds`; leave them empty for the defaults.
 - Pi: the flags `--smartcompact-allow-line`, `--smartcompact-min-freed` and `--smartcompact-idle-seconds`.

@@ -12,7 +12,7 @@ export function withFullInstructions<T extends { instructions?: string }>(e: T):
 
 /**
  * 一次压缩是不是插件排的 /compact：以手动触发、参数是这个标记认出。
- * 排队之后压缩过或用户发了新消息，排队标记已清掉，这次就是作废的（stale）。
+ * 排队之后压缩过、用户本人来了消息或命令、或一轮结束时重新判断不该压了，排队的单已撤销，这次就是作废的（stale）。
  */
 export function queuedCompaction(e: { trigger: string; instructions?: string }, stillQueued: boolean): 'ours' | 'stale' | null {
   if (e.trigger !== 'manual' || e.instructions !== QUEUED_COMPACT_ARGS) return null
